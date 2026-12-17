@@ -8,32 +8,21 @@
 
 - **시세는 같은 자산이라도 소스마다 다르다.** 거래소 간 스프레드, 적재 지연, 값 고정(stale) 같은 불일치는 분석 지표의 신뢰를 흔든다.
 - **데이터 정합성(integrity)** 을 시스템으로 검증하는 것이 이 프로젝트의 핵심.
-- 부가 목표: 홈랩 (가정 PC + k3s) 위에서 Airflow · ClickHouse · dbt · Grafana를 24/7 운영하며 실습.
+- 부가 목표: WebSocket 실시간 수집 · Kafka 디커플링 · ClickHouse 학습. **운영이 아니라 "받고 싶을 때만" 수동으로 돌리는 학습용** 프로젝트.
 
 ---
 
 ## 아키텍처
 
 ```
-┌────────────────────────┐    Tailscale     ┌────────────────────────────────────┐
-│  MacBook Air (개발)    │ ◀──────────────▶ │  가정 PC (24/7 K8s 노드)           │
-│  - kubectl / Lens      │                  │  Ubuntu 22.04 LTS + k3s            │
-│  - VSCode + Remote-SSH │                  │                                    │
-│  - dbt CLI             │                  │  ┌────────────────────────────┐    │
-│  - git push            │                  │  │ Airflow (1분 수집 DAG)     │    │
-└────────────────────────┘                  │  ├────────────────────────────┤    │
-            │                               │  │ ClickHouse (MergeTree)     │    │
-            └── git push ──▶ GitHub ───────▶│  ├────────────────────────────┤    │
-                                            │  │ dbt-clickhouse (변환)      │    │
-                                            │  ├────────────────────────────┤    │
-                                            │  │ Grafana + Prometheus       │    │
-                                            │  └────────────┬───────────────┘    │
-                                            └───────────────┼────────────────────┘
-                                                            │ Slack Webhook
-                                                            ▼ [price-integrity][severity]
+ [수집=producer]        [버퍼]            [적재=consumer]      [변환 = dbt 4-layer]              [알림]
+ ws_collector.py  ──> Kafka ──────────> kafka_to_clickhouse ─> raw ─> stg ─> int ─> marts ─> Slack
+ (WS push, 4소스)     crypto.ticker.v1   (at-least-once)       (JSON) (정규화) (분집계) (spread)  webhook
+                      파티션 3·key=source_code                  └─ ClickHouse (Docker) ─┘
 ```
 
-> **v0.1 로컬 개발**: k3s 없이 Docker Compose로 ClickHouse 1개만 띄워서 시작. k3s는 마일스톤 1 달성 후 전환.
+> **v0.3 디커플링**: 수집과 적재가 별개 프로세스. ClickHouse가 죽어도 수집은 계속되고(토픽에 쌓임), 오프셋을 되감아 replay 가능.
+> at-least-once 적재 + `stg` dedup으로 **replay 후에도 하류 결과가 소수 10자리까지 동일**함을 검증.
 
 ---
 
@@ -107,7 +96,7 @@ price-integrity/
 ├── loader/                  # v0.3 Kafka consumer → ClickHouse 적재기
 ├── alerts/                  # Slack webhook notifier
 ├── airflow/
-│   └── dags/                # 1분 주기 수집 DAG
+│   └── dags/                # (미사용 — v0.4 k3s/Airflow 제외)
 ├── dbt/
 │   ├── dbt_project.yml
 │   ├── profiles.yml.example # 커밋 O (값 없음). 실제 profiles.yml은 .gitignore
@@ -117,10 +106,10 @@ price-integrity/
 │       ├── intermediate/    # int_crypto__price_tick_long 등
 │       └── marts/           # fct_crypto__price_spread 등
 ├── k8s/
-│   └── helm-values/         # Airflow / Grafana / ClickHouse Helm values
+│   └── helm-values/         # (미사용 — v0.4 k3s/Airflow 제외)
 ├── docs/
 │   └── source_matrix.md     # v0.1 데이터 모델 설계서 (ERD 포함)
-└── scripts/                 # k3s 셋업 · 백필 스크립트
+└── scripts/                 # ClickHouse 초기화 · Kafka 토픽 생성 스크립트
 ```
 
 ---
@@ -129,12 +118,11 @@ price-integrity/
 
 | 영역 | 기술 |
 |---|---|
-| 인프라 | Ubuntu 22.04 LTS · k3s · Tailscale |
-| 오케스트레이션 | Apache Airflow (KubernetesExecutor) |
+| 인프라 | Docker Compose (로컬, 수동 실행) |
+| 수집 | Python asyncio **WebSocket** (Upbit · Bithumb · Coinone · Korbit, 재접속·heartbeat) |
 | 스트리밍 | **Apache Kafka** (3.9 KRaft — v0.3부터 수집/적재 디커플링 버퍼) |
-| 저장 | **ClickHouse** (MergeTree — v0.1은 Docker Compose 로컬, k3s는 마일스톤 1 이후) |
+| 저장 | **ClickHouse** (MergeTree) |
 | 변환 | **dbt-clickhouse** |
-| 모니터링 | Prometheus · Grafana |
 | 알림 | **Slack Webhook** (개인 워크스페이스 `gihun-sideprojects`) |
 | 언어 | Python 3.12 (uv) |
 
@@ -144,18 +132,12 @@ price-integrity/
 
 | 단계 | 내용 | 상태 |
 |---|---|---|
-| 모델링 | `docs/source_matrix.md` v0.1 확정 | ✅ |
-| seed | `dim_asset` / `dim_source` CSV + dbt 프로젝트 초기화 | 🔄 |
-| API 샘플 | Upbit · Bithumb JSON 응답 캡처 → raw 스키마 확정 | ⬜ |
-| 인프라 | Docker Compose ClickHouse 로컬 실행 | ⬜ |
-| collector | Upbit 1분 수집기 (Python + ClickHouse insert) | ⬜ |
-| dbt stg | `stg_upbit__price_tick` 첫 모델 | ⬜ |
-| collector 2 | Bithumb 추가 → `int_crypto__price_tick_long` | ⬜ |
-| mart | `fct_crypto__price_spread` + 룰 1개 | ⬜ |
-| 알림 | Slack webhook + `fct_crypto__anomaly_event` → dispatch | ⬜ |
-| **마일스톤 1** | BTCKRW Upbit↔Bithumb spread 모니터링 E2E 동작 | ⬜ |
-
-> 마일스톤 1 달성 후 블로그 1편 작성 예정.
+| **마일스톤 1** (v0.1) | REST 수집 → dbt spread → `anomaly_event` → `notification_dispatch` → Slack E2E | ✅ |
+| **v0.2** | REST 폴링 → **WebSocket push** 전환 (stg/int/mart 출력 동일 = 회귀 기준) | ✅ |
+| **v0.3** (0~4단계) | collector=producer → **Kafka** → loader=consumer. at-least-once + replay 멱등성 검증, dbt 0줄 수정 | ✅ |
+| v0.3 (5단계) | 무중단 소스 추가 Coinone · Korbit → **4소스** (포맷별 stg + union, loader·int·mart 0줄 수정) | ✅ |
+| 다음 | stg dedup tie-breaker 결정화 · Gopax(5번째 소스) · replay 시 raw 비대 정리 | 🔜 |
+| ~~v0.4~~ | ~~k3s / Airflow 상시 운영~~ — "받고 싶을 때만" 돌리는 성격과 맞지 않아 **제외** | ➖ |
 
 ---
 
